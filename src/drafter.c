@@ -117,8 +117,8 @@ void df_load(Model *m, const char *path, const char *vocab_path) {
         df->k_norm[i] = df_vec(&f, NM(i, 0, "self_attn.k_norm.weight"), 128);
         df->abase[i] = df_vec(&f, NM(i, 0, "attention_conv.base_kernel"), 2 * 2 * 2048);
         df->mbase[i] = df_vec(&f, NM(i, 0, "mlp_conv.base_kernel"), 2 * 2 * 2048);
-        df->Kc[i] = dalloc((size_t)DF_RING * 256 * 4);
-        df->Vc[i] = dalloc((size_t)DF_RING * 256 * 4);
+        df->Kc[i] = dalloc((size_t)DF_RING * 256 * 2);
+        df->Vc[i] = dalloc((size_t)DF_RING * 256 * 2);
     }
 #undef NM
     char dt[8];
@@ -172,7 +172,7 @@ void df_set_vocab(Model *m, const int *extra, int n) {
     if (!df->in) df->in = calloc(VOCAB, 1);
     for (int i = 0; i < df->nbase; i++) df->in[df->base[i]] = 1;
     for (int i = 0; i < n; i++) if (extra[i] >= 0 && extra[i] < VOCAB) df->in[extra[i]] = 1;
-    int *ids = malloc(VOCAB * 4), nv = 0;
+    int *ids = malloc((size_t)(VOCAB + DF_SPARE) * 4), nv = 0;
     for (int i = 0; i < VOCAB; i++) if (df->in[i]) ids[nv++] = i;
     int cap = nv + DF_SPARE;
     const GTensor *t = tensor(m, "output.weight");

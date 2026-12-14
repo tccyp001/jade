@@ -40,17 +40,18 @@
 // ---------------------------------------------------------------------------------------------------------------
 // drafter_kernels.cu
 // ---------------------------------------------------------------------------------------------------------------
+void k_df_set_embed_q8(int q8);
 void k_df_embed(const uint8_t *table, const int *ids, float *out, int n, cudaStream_t st);
 void k_df_rms(const float *x, int64_t ldx, const float *res, float *res_out, const float *w, float *out, int64_t ldo, int n, QX xq,
               cudaStream_t st);
 void k_df_conv(const float *x, const float *d, const float *base, int side, float *out, int n, QX xq, cudaStream_t st);
 void k_df_conv_rms(const float *x, const float *d, const float *base, int side, const float *res, float *res_out, const float *w, float *out,
                    int n, QX xq, cudaStream_t st);
-void k_df_qk(float *qkv, int ld, int has_q, const float *q_norm, const float *k_norm, const int *pos, float *Kc, float *Vc, int n, cudaStream_t st);
-void k_df_attention(const float *qkv, int ld, const float *Kc, const float *Vc, const int *pos, float *part, float *out, int n, QX xq,
+void k_df_qk(float *qkv, int ld, int has_q, const float *q_norm, const float *k_norm, const int *pos, void *Kc, void *Vc, int n, cudaStream_t st);
+void k_df_attention(const float *qkv, int ld, const void *Kc, const void *Vc, const int *pos, float *part, float *out, int n, QX xq,
                     cudaStream_t st);
 size_t df_part_floats(int n);
-void k_df_attn_only(const float *qkv, int ld, const float *Kc, const float *Vc, const int *pos, float *part, int which, cudaStream_t st);
+void k_df_attn_only(const float *qkv, int ld, const void *Kc, const void *Vc, const int *pos, float *part, int which, cudaStream_t st);
 void k_df_topk(const float *logits, int vocab, const int *map, float *cv, int *ci, float *val, int *idx, int n, cudaStream_t st);
 void k_df_gemv4(QW W, QX xq, int T, float *y, int64_t ldy, cudaStream_t st);
 void k_df_gemv4_init(void);
@@ -67,7 +68,7 @@ typedef struct {
     QW fc, hproj, kv[DF_LAYERS], qkv[DF_LAYERS], o[DF_LAYERS], aconv[DF_LAYERS], mconv[DF_LAYERS], gu[DF_LAYERS], down[DF_LAYERS];
     float *hidden_norm, *norm, *in_norm[DF_LAYERS], *post_norm[DF_LAYERS], *q_norm[DF_LAYERS], *k_norm[DF_LAYERS], *abase[DF_LAYERS], *mbase[DF_LAYERS];
     void *A, *B;   // selector codebooks, bf16 [VOCAB][256]
-    float *Kc[DF_LAYERS], *Vc[DF_LAYERS];   // draft KV cache [DF_RING][2][128], by position mod DF_RING
+    uint16_t *Kc[DF_LAYERS], *Vc[DF_LAYERS];   // draft KV cache, bf16 [DF_RING][2][128], by position mod DF_RING
     float *taps, *craw, *c, *kvb, *x0, *res, *h, *t1, *t2, *d, *qkvb, *att, *gub, *out, *logits, *cv, *unary, *hid, *conf, *part;
     int *ci, *cand, *ids, *dpos, *path;
     cudaGraphExec_t graph;
@@ -141,7 +142,7 @@ typedef struct {
     struct Pf *pf, *pfl[2];       // batched prefill: the chunk being issued; the buffers of each lane (see prefill.c)
     Plan *dense_plan[MAXT + 1], *shared_plan[MAXT + 1], *plan_gu, *plan_down;
     // current matmul input (see input()): fp32 source with its transform, and the int8 copy when int8 is on
-    int int8, fuse, noprefetch;               // fuse: QWEN4_NOFUSE=1 turns off the multi-op launches (for A/B checks)
+    int int8, fuse, noprefetch, serve;        // fuse: QWEN4_NOFUSE=1 turns off the multi-op launches (for A/B checks)
     unsigned *route_counter;
     SampleP *samp;   // the running request's sampling (zeroed: greedy)
     QX xq;
@@ -152,6 +153,7 @@ typedef struct {
     int host_pos;
     int max_ctx;      // context limit (QWEN4_MAX_CTX, a multiple of 1024): sizes the caches, the scores and the bitmaps
     int kvfmt;        // K/V cache format (KV_*)
+    int ple_vram;     // the PLE table in VRAM (GPUs with room: 48 GB or more) instead of pinned host memory
     int sw;           // words of a selection bitmap row (max_ctx / 128)
     int64_t ss;       // floats of a decode score row (max_ctx / 4)
     cudaStream_t st;
@@ -163,6 +165,7 @@ typedef struct {
 // model.c
 // ---------------------------------------------------------------------------------------------------------------
 extern size_t vram_used;
+extern const char *requant_dir;   // its subdirectory of requantized matrices
 extern const char *model_dir;   // the data directory: GGUF shards, requant/ cache, dflash2/, vision/
 void *dalloc(size_t n);
 void *upload(const void *src, size_t n);
@@ -171,6 +174,7 @@ QW mat_from(Model *m, const char *name, int type, const uint8_t *src, int64_t ro
 void parse_quant(const char *spec);
 size_t kv_code_bytes(int f);
 size_t kv_scale_bytes(int f);
+size_t gpu_free_bytes(void);
 void load(Model *m, const char *shard1, const char *shard2);
 void init_bytes(void);
 void print_token(Model *m, int id);
@@ -213,6 +217,7 @@ void df_draft(Model *m, int anchor, int p, int *tok, float *conf);
 // ---------------------------------------------------------------------------------------------------------------
 // prefill.c
 // ---------------------------------------------------------------------------------------------------------------
+size_t pf_bytes(int max_ctx, int chunk, int use_df);
 int pf_chunk(const Model *m);
 int pf_supported(Model *m);
 void pf_alloc(Model *m);

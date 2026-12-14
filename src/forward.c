@@ -89,9 +89,9 @@ static void dump_h(Model *m, int T) {
 }
 
 // indexer grid (in 4-token blocks) for a context of n tokens, rounded up to 1024 tokens so that a captured decode graph
-// stays valid for many steps (blocks beyond the real context exit on the device); past 43520 blocks the score kernel's
-// grid is at its cap (it strides over the rest) and the graph no longer changes
-int idx_grid(int n) { int g = (n + 1023) / 1024 * 256; return g < 43520 ? g : 43520; }
+// stays valid for many steps (blocks beyond the real context exit on the device); past k_idx_maxgrid() * 64 blocks (43520
+// on the 5090) the score kernel's grid is at its cap (it strides over the rest) and the graph no longer changes
+int idx_grid(int n) { int g = (n + 1023) / 1024 * 256, cap = k_idx_maxgrid() * 64; return g < cap ? g : cap; }
 
 // One window of T rows at device position *m->pos. indexed: attention reads only the indexer's top IDX_TOP blocks per
 // query (QSA, past IDX_TOP * 4 + 3 tokens of context) instead of the whole cache.

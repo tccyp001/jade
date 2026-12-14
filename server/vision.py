@@ -204,15 +204,22 @@ class VisionTower:
             return x.to(torch.bfloat16)   # [n / 4, out_dim], row-major over the merged grid
 
 
+BIG_GPU_BYTES = 48 << 30   # a GPU this large (the RTX PRO 6000's 96 GB) holds the engine and the tower together
+
+
 def pick_device() -> str:
     """JADE_VISION_DEVICE, else the last CUDA device when there are two or more (torch orders the fastest first, so the
-    engine has cuda:0 and the tower another card), else the CPU: with a single GPU the engine fills it, and the tower
-    would not fit beside it. Only the chosen device gets a CUDA context."""
+    engine has cuda:0 and the tower another card), else cuda:0 when that one GPU has 48 GB or more (the engine takes
+    under 60 GB there even at 2M context, the tower ~2 GB), else the CPU: on a 32 GB card the engine fills it, and the
+    tower would not fit beside it. Only the chosen device gets a CUDA context."""
     if env("VISION_DEVICE"):
         return env("VISION_DEVICE")
-    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
+    if not torch.cuda.is_available():
         return "cpu"
-    return f"cuda:{torch.cuda.device_count() - 1}"
+    n = torch.cuda.device_count()
+    if n >= 2:
+        return f"cuda:{n - 1}"
+    return "cuda:0" if torch.cuda.get_device_properties(0).total_memory >= BIG_GPU_BYTES else "cpu"
 
 
 def load_tower(ref_dir: str) -> VisionTower:

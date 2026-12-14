@@ -9,7 +9,8 @@
 #   tools/download.sh --check         # only verify what is there
 #
 # Sources (Hugging Face; HF_TOKEN is sent if set, HF_ENDPOINT overrides https://huggingface.co):
-#   unsloth/Qwen4-35B-A3B-GGUF      UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf
+#   unsloth/Qwen4-35B-A3B-GGUF      UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf, or with
+#                                   JADE_GGUF=UD-Q6_K_XL its UD-Q6_K_XL (52 GB; for a GPU with room: RTX PRO 6000)
 #   RadixArk/Qwen4-35B-A3B-Dflash2  model.safetensors (+ config.json, LICENSE, README.md)
 #   Qwen/Qwen4-35B-A3B              the model.visual.* tensors only, by range requests (tools/fetch_vision.py)
 # Shipped in this tree (data/): the draft vocabulary lists. Optional and not downloadable:
@@ -38,9 +39,15 @@ GGUF_REPO=unsloth/Qwen4-35B-A3B-GGUF GGUF_REV=85a51187d937d87d799be9a10fa30732ee
 DF_REPO=RadixArk/Qwen4-35B-A3B-Dflash2 DF_REV=162f0a55c9d0649a91eaf7d4514df15f6c5c95c8
 
 # path in DATA | sha256 | url ("" = fetched another way or not downloadable; "optional" = local only, never required)
+GQ=${JADE_GGUF:-UD-Q4_K_XL}
+case $GQ in
+    UD-Q4_K_XL) SHA1=c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8 SHA2=419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4 ;;
+    UD-Q6_K_XL) SHA1=078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d SHA2=537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e ;;
+    *) echo "JADE_GGUF=$GQ: jade knows UD-Q4_K_XL and UD-Q6_K_XL" >&2; exit 2 ;;
+esac
 FILES=(
-  "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf|c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8|$HF/$GGUF_REPO/resolve/$GGUF_REV/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
-  "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf|419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4|$HF/$GGUF_REPO/resolve/$GGUF_REV/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+  "Qwen4-35B-A3B-$GQ-00001-of-00002.gguf|$SHA1|$HF/$GGUF_REPO/resolve/$GGUF_REV/$GQ/Qwen4-35B-A3B-$GQ-00001-of-00002.gguf"
+  "Qwen4-35B-A3B-$GQ-00002-of-00002.gguf|$SHA2|$HF/$GGUF_REPO/resolve/$GGUF_REV/$GQ/Qwen4-35B-A3B-$GQ-00002-of-00002.gguf"
   "dflash2/model.safetensors|50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d|$HF/$DF_REPO/resolve/$DF_REV/model.safetensors"
   "dflash2/config.json||$HF/$DF_REPO/resolve/$DF_REV/config.json"
   "dflash2/LICENSE||$HF/$DF_REPO/resolve/$DF_REV/LICENSE"

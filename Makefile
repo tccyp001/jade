@@ -18,7 +18,7 @@ OBJ = $(HOST:%=$(B)/%.o) $(LIBS:%=$(B)/%.o) $(CUDA_SRC:%=$(B)/%.o)
 all: jade qwen4
 
 jade: $(OBJ)
-	$(NVCC) -o $@ $^ -lcudart -Xcompiler -fopenmp -Xlinker -rpath,$(CUDA)/lib64
+	$(NVCC) -o $@ $^ -lcudart -ldl -Xcompiler -fopenmp -Xlinker -rpath,$(CUDA)/lib64
 
 qwen4: jade
 	ln -sf jade qwen4

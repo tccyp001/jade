@@ -113,6 +113,7 @@ void k_gemv(QW W, const Plan *plan, int ngroups, int np, int mode, const float *
 int k_gemv2(QW A, const Plan *pa, int nga, float *ya, int64_t ldya, QW B, const Plan *pb, int ngb, float *yb, int64_t ldyb,
             int np, QX xq, cudaStream_t st);
 void k_quant_x(const float *x, int64_t ldx, int mode, int rows, int cols, QX out, cudaStream_t st);
+void k_set_table_types(int embed_is_q8, int ple_is_q8);   // token / PLE tables: IQ4_NL (0) or Q8_0 (1)
 void k_embed(const uint8_t *table, const int *tokens, const int *pos, float *h, int T, cudaStream_t st);
 void k_img_embed(const void *src, float *h, int n, cudaStream_t st);
 void k_hc_write_norm(float *h, const float *y, const float *o_prev, const float *w, float *xn, QX xq, int T, cudaStream_t st);
@@ -133,6 +134,8 @@ void k_attn_prep(const float *qg, const float *kv, const float *iqk, const float
                  const float *iq_norm, const float *ik_norm, const int *pos, const float *rope_cs, float *qout, float *iqout,
                  KV c, void *ikc, void *bkc, int ring, int T, cudaStream_t st);
 void k_ikc_tail(const float *iqk, void *ikc, int p0, int T, cudaStream_t st);
+int k_nsm(void);         // SMs of device 0 (170 on the RTX 5090, 188 on the RTX PRO 6000): sizes grid caps
+int k_idx_maxgrid(void);  // the indexer score kernel's grid cap: 4 blocks per SM
 void k_indexer(const float *iq, const void *bkc, const int *pos, float *score, int64_t lds, uint32_t *sel, int sw, int T, int max_blocks,
                cudaStream_t st);
 void k_attention(const float *q, KV c, const int *pos, const uint32_t *sel, int sw, int use_sel, float *part, const float *qg, float *out,

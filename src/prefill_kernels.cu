@@ -533,8 +533,7 @@ static void pf_gemm(const QW &W, int T, int xrows, const PfTile *tiles, const in
         mp.x = pg_map(xq.q, 1, K, xrows, K, KS, BN, st);
         if (TYPE == QT_Q8_0) mp.xd = pg_map(xq.d, 4, K / 32, xrows, K / 32 * 4, 4, BN, st);
     }
-    static int nsm;
-    if (!nsm) cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, 0);
+    const int nsm = k_nsm();
     const int ntile = (W.rows + BM - 1) / BM * (GR ? max_tiles : (T + BN - 1) / BN) * nz;
     const int grid = ntile < nsm ? ntile : nsm;
     pf_gemm_k<TYPE, BM, BN, KS, NS, WR, GR, GX, SW, OUT><<<grid, 256, smem, st>>>(mp, W, tiles, ntiles, xmap, ymap, xq, T, y, ldy, nz, hq, hrow0);

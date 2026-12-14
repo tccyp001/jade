@@ -10,10 +10,12 @@
 #   --data DIR     where the weights go (default $JADE_DATA, else ~/jade-data)
 #   --from DIR     reuse weights from an existing data directory (hard links on the same filesystem, else copies)
 #   --cuda DIR     the CUDA toolkit to build with (default $CUDA, else the newest /usr/local/cuda-13*)
+#   --gguf Q       the model file: UD-Q4_K_XL (default, 36 GB) or UD-Q6_K_XL (52 GB: experts in Q6_K, for a GPU of
+#                  48 GB or more such as the RTX PRO 6000); also $JADE_GGUF. Start it with JADE_GGUF=Q ./run.sh
 #   --dry-run      the same as --check
 #   -h, --help     this help
 #
-# Needs: Linux, an NVIDIA RTX 5090 with driver 580 or newer, the CUDA 13 toolkit, gcc with OpenMP, make, curl,
+# Needs: Linux, an NVIDIA RTX 5090 or RTX PRO 6000 (Blackwell, sm_120) with driver 580 or newer, the CUDA 13 toolkit, gcc with OpenMP, make, curl,
 # python3 3.10 or newer, ~50 GB of free disk and 32 GB of RAM or more. Image input is optional and runs on a second
 # GPU if there is one, else on the CPU.
 set -euo pipefail
@@ -33,6 +35,7 @@ while [ $# -gt 0 ]; do
         --data) DATA=${2:?--data needs a directory}; shift 2 ;;
         --from) FROM=${2:?--from needs a directory}; shift 2 ;;
         --cuda) CUDA_DIR=${2:?--cuda needs a directory}; shift 2 ;;
+        --gguf) JADE_GGUF=${2:?--gguf needs UD-Q4_K_XL or UD-Q6_K_XL}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "unknown option: $1 (see ./setup.sh --help)" >&2; exit 2 ;;
     esac
@@ -75,14 +78,17 @@ gpu=$(printf '%s\n' "$sm120" | head -1)
 gname=$(printf '%s' "$gpu" | awk -F', ' '{print $2}'); gidx=${gpu%%,*}
 case $gname in
     *5090*) ok "$gname, $(printf '%s' "$gpu" | awk -F', ' '{print $4}')" ;;
-    *) warn "$gname is sm_120 but not an RTX 5090: jade is only tested on the 5090 (170 SMs, 32 GB); it may not work" ;;
+    *"RTX PRO 6000"*) ok "$gname, $(printf '%s' "$gpu" | awk -F', ' '{print $4}') (the PLE table goes into VRAM, the K/V cache stays bf16 to 2M)" ;;
+    *) warn "$gname is sm_120 but not an RTX 5090 or RTX PRO 6000: jade is tested on those two only; it may not work" ;;
 esac
 if [ "$NGPU" -gt 1 ]; then
     info "$NGPU GPUs: the engine uses CUDA device 0 (CUDA numbers the fastest card first, normally the 5090)"
     [ "$gidx" = 0 ] || info "(nvidia-smi lists it as $gidx: nvidia-smi orders by PCI bus, CUDA by speed)"
     [ $VISION = 1 ] && info "image input will run on the other GPU"
 elif [ $VISION = 1 ]; then
-    info "one GPU: image input will run on the CPU (about 1.5 s for a 500-token screenshot)"
+    gmem=$(printf '%s' "$gpu" | awk -F', ' '{print $4 + 0}')   # MiB
+    if [ "$gmem" -ge 49152 ]; then info "one GPU of $((gmem / 1024)) GiB: image input will run on it, beside the engine"
+    else info "one GPU: image input will run on the CPU (about 1.5 s for a 500-token screenshot)"; fi
 fi
 
 for t in make gcc curl sha256sum; do
@@ -120,7 +126,13 @@ else ok "$(gib "$mem") of RAM (11.5 GB of it stays pinned while jade runs)"; fi
 
 # Disk: the files that are not there yet (by size), plus the engine's requant/ cache (~14 GB, written at first start).
 need=0
-want=("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf 24719106144" "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf 11520258240"
+export JADE_GGUF=${JADE_GGUF:-UD-Q4_K_XL}
+case $JADE_GGUF in
+    UD-Q4_K_XL) s1=24719106144 s2=11520258240 ;;
+    UD-Q6_K_XL) s1=30450999392 s2=21760487616 ;;
+    *) die "--gguf $JADE_GGUF: jade knows UD-Q4_K_XL and UD-Q6_K_XL." ;;
+esac
+want=("Qwen4-35B-A3B-$JADE_GGUF-00001-of-00002.gguf $s1" "Qwen4-35B-A3B-$JADE_GGUF-00002-of-00002.gguf $s2"
       "dflash2/model.safetensors 790326352")
 [ $VISION = 1 ] && want+=("vision/visual.safetensors 893182280")
 for w in "${want[@]}"; do

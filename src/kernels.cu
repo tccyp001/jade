@@ -1373,7 +1373,9 @@ extern "C" void k_quant_x(const float *x, int64_t ldx, int mode, int rows, int c
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Embedding: rows of the IQ4_NL token table, repeated into the 4 hyper-connection streams. Also used for PLE rows.
+// Embedding: rows of the token table, repeated into the 4 hyper-connection streams. Also used for PLE rows. The tables
+// are IQ4_NL in the UD-Q4_K_XL file and Q8_0 in the larger ones (UD-Q6_K_XL, UD-Q8_K_XL): k_set_table_types says which.
+// Both have 32-value blocks led by an fp16 scale: IQ4_NL 18 bytes (16 nibbles into a 16-entry codebook), Q8_0 34 bytes.
 // ---------------------------------------------------------------------------------------------------------------
 __constant__ int8_t kvalues_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 __device__ __forceinline__ float deq_iq4nl(const uint8_t *row, int c) {   // element c of an IQ4_NL row
@@ -1382,18 +1384,25 @@ __device__ __forceinline__ float deq_iq4nl(const uint8_t *row, int c) {   // ele
     uint8_t q = b[2 + (i & 15)];
     return h2f(b) * kvalues_iq4nl[i < 16 ? (q & 0xF) : (q >> 4)];
 }
-__global__ void embed_k(const uint8_t *table, const int *tokens, const int *pos, float *h, int hidden, int hc) {
+__device__ __forceinline__ float deq_q8_0(const uint8_t *row, int c) {   // element c of a Q8_0 row
+    const uint8_t *b = row + (c / 32) * 34;
+    return h2f(b) * (float)(int8_t)b[2 + c % 32];
+}
+__device__ __forceinline__ float deq_tab(const uint8_t *row, int c, int q8) { return q8 ? deq_q8_0(row, c) : deq_iq4nl(row, c); }
+static int embed_q8, ple_q8;   // the token table's and the PLE table's type: 0 IQ4_NL, 1 Q8_0
+extern "C" void k_set_table_types(int embed_is_q8, int ple_is_q8) { embed_q8 = embed_is_q8; ple_q8 = ple_is_q8; }
+__global__ void embed_k(const uint8_t *table, const int *tokens, const int *pos, float *h, int hidden, int hc, int q8) {
     PDL_ENTRY();
     int t = blockIdx.x;
     int tok = tokens[*pos + t];
-    const uint8_t *row = table + (int64_t)tok * (hidden / 32 * 18);
+    const uint8_t *row = table + (int64_t)tok * (hidden / 32 * (q8 ? 34 : 18));
     for (int c = threadIdx.x; c < hidden; c += blockDim.x) {
-        float v = deq_iq4nl(row, c);
+        float v = deq_tab(row, c, q8);
         for (int s = 0; s < hc; s++) h[(int64_t)t * hidden * hc + s * hidden + c] = v;
     }
 }
 extern "C" void k_embed(const uint8_t *table, const int *tokens, const int *pos, float *h, int T, cudaStream_t st) {
-    launch(embed_k, dim3(T), dim3(256), st, table, tokens, pos, h, HIDDEN, HC);
+    launch(embed_k, dim3(T), dim3(256), st, table, tokens, pos, h, HIDDEN, HC, embed_q8);
 }
 // image rows (bf16 [n][2048], host-mapped) in place of n token embeddings, into every hyper-connection stream
 __global__ void img_embed_k(const __nv_bfloat16 *src, float *h, int hidden, int hc) {
@@ -1463,7 +1472,6 @@ __global__ void hc_norm_k(float *h, const float *y, const float *ye, const float
 #define HCS_CH 512           // columns per down item (a quarter of a stream)
 #define HCS_NCH (HC * HIDDEN / HCS_CH)
 #define HCS_RG 64            // rows per down item
-#define HCS_PS 20            // shared-memory stride of a 16-value part (+4 floats: conflict-free float4 reads)
 #define HCS_NUP (HIDDEN / 32)
 #define HCU_C 32     // (also used by hc_up_mix_k below)
 #define HCU_PAD 132
@@ -1484,17 +1492,9 @@ __device__ __forceinline__ unsigned ld_acquire(const unsigned *p) {
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
 }
-// four int8 as floats, exactly and on the FMA pipe: q + 128 as the low byte of 2^23 + (q + 128), less 2^23 + 128
-__device__ __forceinline__ float4 i8x4_f(unsigned q) {
-    unsigned u = q ^ 0x80808080u;
-    return make_float4(__uint_as_float(__byte_perm(u, 0x4B000000u, 0x7650u)) - 8388736.f,
-                       __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7651u)) - 8388736.f,
-                       __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7652u)) - 8388736.f,
-                       __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7653u)) - 8388736.f);
-}
 __device__ void hcs_down(const HcArgs &a, int it) {
-    __shared__ __align__(16) float as[HC_TMAX][HCS_CH / 16 * HCS_PS];
-    __shared__ float red[8][HC_TMAX];
+    __shared__ __align__(16) int8_t aq[HC_TMAX][HCS_CH];
+    __shared__ float ad[HC_TMAX][HCS_CH / 32], red[8][HC_TMAX];
     int tid = threadIdx.x, w = tid / WARP, lane = tid % WARP, T = a.T, R = a.down.rows;
     int rg = it / HCS_NCH, cc = it % HCS_NCH, gc0 = cc * HCS_CH, s = gc0 / HIDDEN;   // first column (of 8192), stream
     // this lane's weights: rows rg*64 + 8w .. +7, part `lane` of the chunk (all loads in flight before the staging)
@@ -1506,12 +1506,12 @@ __device__ void hcs_down(const HcArgs &a, int it) {
         wq[i] = __ldcg((const int4 *)((const int8_t *)a.down.w + (int64_t)row * a.down.cols + gc0 + lane * 16));
         wd[i] = __half2float(__ldcg((const __half *)a.down.s + (int64_t)row * (a.down.cols / 32) + (gc0 + lane * 16) / 32));
     }
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-    // h' for every token: all tokens' loads are issued before any store (a token per round trip would make the
-    // item's latency grow with T)
     float nv[2], hv[HC_TMAX][2];
 #pragma unroll
     for (int k = 0; k < 2; k++) nv[k] = a.nw[gc0 + tid + 256 * k];
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    // h' for every token: all tokens' loads are issued before any store (a token per round trip would make the
+    // item's latency grow with T)
 #pragma unroll
     for (int t = 0; t < HC_TMAX; t++) {
         if (t < T) {
@@ -1534,10 +1534,11 @@ __device__ void hcs_down(const HcArgs &a, int it) {
             float ss = 0.f;
 #pragma unroll
             for (int k = 0; k < 2; k++) {
-                int j = tid + 256 * k;   // column within the chunk
-                float v = hv[t][k];
+                int j = tid + 256 * k;   // column within the chunk (warp w holds 32 consecutive columns)
+                float v = hv[t][k], u = v * nv[k], d = warp_max(fabsf(u)) / 127.f;
                 ss += v * v;
-                as[t][(j / 16) * HCS_PS + j % 16] = v * nv[k];
+                aq[t][j] = (int8_t)(d > 0.f ? __float2int_rn(u / d) : 0);
+                if (lane == 0) ad[t][j / 32] = d;
                 if (rg == 0) a.h_out[(int64_t)t * HC * HIDDEN + gc0 + j] = v;
             }
             ss = warp_sum(ss);
@@ -1550,24 +1551,19 @@ __device__ void hcs_down(const HcArgs &a, int it) {
         for (int i = 0; i < 8; i++) v += red[i][tid];
         a.pss[tid * HCS_NCH + cc] = v;
     }
-    // partial dots of the 8 rows x part `lane`, then a warp sum per (row, token)
+    // partial dots of the 8 rows x part `lane` via dp4a, then a warp sum per (row, token)
 #pragma unroll
     for (int t = 0; t < HC_TMAX; t++) {
         if (t >= T) break;
-        const float4 *xp = (const float4 *)&as[t][lane * HCS_PS];
-        float4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
-        float xv[16] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w, x2.x, x2.y, x2.z, x2.w, x3.x, x3.y, x3.z, x3.w};
-        float v[8];
+        int4 xq = *(const int4 *)(aq[t] + lane * 16);
+        float xd = ad[t][lane / 2], v[8];
 #pragma unroll
         for (int i = 0; i < 8; i++) {
-            const unsigned *qw = (const unsigned *)&wq[i];
-            float sum = 0.f;
-#pragma unroll
-            for (int k = 0; k < 4; k++) {
-                float4 f = i8x4_f(qw[k]);
-                sum += f.x * xv[4 * k] + f.y * xv[4 * k + 1] + f.z * xv[4 * k + 2] + f.w * xv[4 * k + 3];
-            }
-            v[i] = sum * wd[i];
+            int dot = __dp4a(wq[i].x, xq.x, 0);
+            dot = __dp4a(wq[i].y, xq.y, dot);
+            dot = __dp4a(wq[i].z, xq.z, dot);
+            dot = __dp4a(wq[i].w, xq.w, dot);
+            v[i] = (float)dot * (wd[i] * xd);
         }
         // reduce-scatter over the lanes (9 shuffles for 8 sums): lane bits 4, 3, 2 pick the row, bits 1, 0 are summed
         bool b4 = lane & 16, b3 = lane & 8, b2 = lane & 4;
@@ -1586,13 +1582,14 @@ __device__ void hcs_down(const HcArgs &a, int it) {
     if (tid == 0) atomicAdd(&a.cnt[4], 1u);   // (cnt: the group's counters)
 }
 __device__ void hcs_up(const HcArgs &a, int u, unsigned n_down, const HcArgs &a0, int ng) {
-    __shared__ float lo[HC_TMAX][2 * HCU_PAD];
-    __shared__ float mix[HC_TMAX][HC][HCU_C], rrs[HC_TMAX][HC];
+    __shared__ float lof[HC_TMAX][HC_RANK];
+    __shared__ __align__(16) int8_t loq[HC_TMAX][HC_RANK];
+    __shared__ float lod[HC_TMAX][HC_RANK / 32], mix[HC_TMAX][HC][HCU_C], rrs[HC_TMAX][HC];
     int tid = threadIdx.x, w = tid / WARP, lane = tid % WARP, T = a.T, R = a.down.rows;
     int c0 = u * HCU_C, j = tid / 2, half = tid % 2, st = j / HCU_C, c = j % HCU_C;
     int64_t row = (int64_t)st * HIDDEN + c0 + c;
     // everything that does not depend on the down items, before waiting for them: this thread's half row of `up`,
-    // and (warp w = token w, lane = column c0 + lane) h' and the norm weights of the 4 streams
+    // and the norm weights of the 4 streams
     int4 q[8];
     const int4 *wp = (const int4 *)((const int8_t *)a.up.w + row * HC_RANK + half * 128);
 #pragma unroll
@@ -1602,25 +1599,16 @@ __device__ void hcs_up(const HcArgs &a, int u, unsigned n_down, const HcArgs &a0
     for (int i = 0; i < 4; i++) d[i] = h2f((const __half *)a.up.s + row * (HC_RANK / 32) + half * 4 + i);
     float hp[HC], nv[HC];
     int tw = w, cc = c0 + lane;
+#pragma unroll
+    for (int s2 = 0; s2 < HC; s2++) nv[s2] = a.nw[s2 * HIDDEN + cc];
     asm volatile("griddepcontrol.wait;" ::: "memory");
-    if (tw < T) {
-        float yv = 0.f;
-        if (a.y) {
-            yv = (a.ye ? sigm(a.lg[tw * 257 + 256]) : 1.f) * a.y[tw * HIDDEN + cc];
-            if (a.ye)
-#pragma unroll
-                for (int k = 0; k < 8; k++) yv += a.wts[tw * 8 + k] * a.ye[(int64_t)(tw * 8 + k) * HIDDEN + cc];
-        }
-#pragma unroll
-        for (int s2 = 0; s2 < HC; s2++) {
-            float inj = a.y ? 2.f * sigm(a.o_prev[tw * HC_O + HC_RANK + s2] * 0.25f) : 0.f;
-            hp[s2] = a.h_in[(int64_t)tw * HC * HIDDEN + s2 * HIDDEN + cc] + inj * yv;
-            nv[s2] = a.nw[s2 * HIDDEN + cc];
-        }
-    }
     if (tid == 0)
         while (ld_acquire(&a.cnt[4]) < n_down) __nanosleep(32);
     __syncthreads();
+    // h' was already combined and stored into h_out by hcs_down (rg == 0) before its fence
+    if (tw < T)
+#pragma unroll
+        for (int s2 = 0; s2 < HC; s2++) hp[s2] = __ldcg(a.h_out + (int64_t)tw * HC * HIDDEN + s2 * HIDDEN + cc);
     // the norm factors (thread = token x stream: its 4 chunks' sums of squares), loaded with the first batch below
     float4 sq = {0.f, 0.f, 0.f, 0.f};
     if (tid < T * HC) sq = __ldcg((const float4 *)(a.pss + (tid / HC) * HCS_NCH + (tid % HC) * 4));
@@ -1647,11 +1635,16 @@ __device__ void hcs_up(const HcArgs &a, int u, unsigned n_down, const HcArgs &a0
 #pragma unroll
                 for (int s2 = 0; s2 < HC; s2++) v += rrs[t][s2] * (pdv[k][s2].x + pdv[k][s2].y + pdv[k][s2].z + pdv[k][s2].w);
                 if (u == 0) a.o[t * HC_O + r] = v;
-                if (r < HC_RANK) lo[t][(r / 128) * HCU_PAD + r % 128] = silu(v * 0.25f);
+                if (r < HC_RANK) lof[t][r] = silu(v * 0.25f);
             }
         }
     }
     __syncthreads();
+    for (int t = 0; t < T; t++) {
+        float val = lof[t][tid], sc = warp_max(fabsf(val)) / 127.f;
+        loq[t][tid] = (int8_t)(sc > 0.f ? __float2int_rn(val / sc) : 0);
+        if (lane == 0) lod[t][w] = sc;
+    }
     // the last up item past its read resets the counters for the next launch (while the others run their up GEMV);
     // the workspace needs no reset: every value is stored, not accumulated
     __shared__ int last;
@@ -1661,19 +1654,22 @@ __device__ void hcs_up(const HcArgs &a, int u, unsigned n_down, const HcArgs &a0
         for (int g = 0; g < ng; g++) a0.cnt[4 + 4 * g] = 0;
         a0.cnt[0] = 0;
     }
-    const unsigned *qw = (const unsigned *)q;
     for (int t = 0; t < T; t++) {
-        const float4 *at = (const float4 *)&lo[t][half * HCU_PAD];
+        const int4 *at = (const int4 *)(loq[t] + half * 128);
+        const float *dt = lod[t] + half * 4;
         float sum = 0.f;
 #pragma unroll
         for (int b = 0; b < 4; b++) {
-            float sb = 0.f;
-#pragma unroll
-            for (int k = 0; k < 8; k++) {
-                float4 f = i8x4_f(qw[b * 8 + k]), x4 = at[b * 8 + k];
-                sb += f.x * x4.x + f.y * x4.y + f.z * x4.z + f.w * x4.w;
-            }
-            sum += sb * d[b];
+            int4 a0v = at[2 * b], a1v = at[2 * b + 1], w0 = q[2 * b], w1 = q[2 * b + 1];
+            int dot = __dp4a(w0.x, a0v.x, 0);
+            dot = __dp4a(w0.y, a0v.y, dot);
+            dot = __dp4a(w0.z, a0v.z, dot);
+            dot = __dp4a(w0.w, a0v.w, dot);
+            dot = __dp4a(w1.x, a1v.x, dot);
+            dot = __dp4a(w1.y, a1v.y, dot);
+            dot = __dp4a(w1.z, a1v.z, dot);
+            dot = __dp4a(w1.w, a1v.w, dot);
+            sum += (float)dot * (d[b] * dt[b]);
         }
         sum += __shfl_xor_sync(0xffffffff, sum, 1);
         if (half == 0) mix[t][st][c] = sum;
@@ -2199,7 +2195,12 @@ extern "C" void k_ikc_tail(const float *iqk, void *ikc, int p0, int T, cudaStrea
 // 128 dims are permuted alike in A and B so that a thread reads 8 contiguous dims (16 B) of a key per two k-steps:
 // k-steps 2s, 2s+1 of thread (gid, tig) cover dims 32s + 8tig + 0..7. A warp scores 8 blocks per step; the grid
 // strides over the blocks (its size is capped, see idx_grid in forward.c).
-#define IDX_MAXGRID 680
+extern "C" int k_nsm(void) {
+    static int n;
+    if (!n) cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, 0);
+    return n;
+}
+extern "C" int k_idx_maxgrid(void) { return 4 * k_nsm(); }   // 680 on the 5090
 __device__ __forceinline__ void mma_bf16(float *c, uint4 a, uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
@@ -2375,7 +2376,7 @@ __global__ void __cluster_dims__(IDX_CL, 1, 1) __launch_bounds__(IDX_ST) idx_sel
 }
 extern "C" void k_indexer(const float *iq, const void *bkc, const int *pos, float *score, int64_t lds, uint32_t *sel, int sw, int T,
                           int max_blocks, cudaStream_t st) {
-    launch(idx_score_k, dim3(min((max_blocks + 63) / 64, IDX_MAXGRID)), dim3(256), st, iq, (const __nv_bfloat16 *)bkc, pos, score, lds, T);
+    launch(idx_score_k, dim3(min((max_blocks + 63) / 64, k_idx_maxgrid())), dim3(256), st, iq, (const __nv_bfloat16 *)bkc, pos, score, lds, T);
     static int init = 0;
     if (!init) {
         cudaFuncSetAttribute(idx_select_k<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, IDX_SKEYS(8) * 4);
@@ -2613,10 +2614,10 @@ extern "C" void k_moe_route(const float *logits, int T, Plan *gu, Plan *down, fl
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// PLE (layer 1). n-gram ids from the token history (EOS-separated segments), rows gathered from the host-mapped
-// IQ4_NL table: emb[T][16 heads x 128].
+// PLE (layer 1). n-gram ids from the token history (EOS-separated segments), rows gathered from the table (host-mapped,
+// or in VRAM on a large GPU; IQ4_NL, 72-byte rows, or Q8_0, 136-byte rows): emb[T][16 heads x 128].
 // ---------------------------------------------------------------------------------------------------------------
-__global__ void ple_embed_k(const int *tokens, const int *pos, const uint8_t *table, PleHash hs, float *emb) {
+__global__ void ple_embed_k(const int *tokens, const int *pos, const uint8_t *table, PleHash hs, float *emb, int q8) {
     PDL_ENTRY();
     int t = blockIdx.x, hh = blockIdx.y, j = threadIdx.x;   // 16 heads, 128 threads
     int p = *pos + t;
@@ -2627,13 +2628,14 @@ __global__ void ple_embed_k(const int *tokens, const int *pos, const uint8_t *ta
     long long mixed = (t0 * hs.mult[0]) ^ (t1 * hs.mult[1]);
     if (hh >= 8) mixed ^= t2 * hs.mult[2];
     long long id = mixed % hs.size[hh] + hs.offset[hh];   // mixed >= 0: multipliers keep products below 2^63
-    __shared__ uint8_t row[72];
-    if (j < 18) *(uint32_t *)(row + 4 * j) = *(const uint32_t *)(table + id * 72 + 4 * j);   // zero-copy read over PCIe
+    __shared__ __align__(4) uint8_t row[136];
+    const int words = q8 ? 34 : 18;   // one 128-value row: 4 blocks of 34 or 18 bytes
+    if (j < words) *(uint32_t *)(row + 4 * j) = *(const uint32_t *)(table + id * (4 * words) + 4 * j);   // zero-copy over PCIe when host-mapped
     __syncthreads();
-    emb[t * 2048 + hh * 128 + j] = deq_iq4nl(row, j);
+    emb[t * 2048 + hh * 128 + j] = deq_tab(row, j, q8);
 }
 extern "C" void k_ple_embed(const int *tokens, const int *pos, const uint8_t *table, PleHash hs, float *emb, int T, cudaStream_t st) {
-    launch(ple_embed_k, dim3(T, 16), dim3(128), st, tokens, pos, table, hs, emb);
+    launch(ple_embed_k, dim3(T, 16), dim3(128), st, tokens, pos, table, hs, emb, ple_q8);
 }
 // per (t, stream): gate = signed_sqrt(norm_k(key_s) . norm_q(h_s) / sqrt(2048)); val_s = sigmoid(gate) * value;
 // vn_s = norm_conv(val_s). key[T][8192], value[T][2048] from GEMVs.

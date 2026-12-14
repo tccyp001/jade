@@ -58,10 +58,11 @@ The end of a request.
 - `context`: the prompt plus the generation reached the engine's context limit.
 
 ## Prefix reuse
-After every prefill the engine checkpoints the recurrent state with its token sequence and keeps the most recent few
-checkpoints (LRU). A prompt that extends a checkpoint's tokens (strictly longer) restores it and prefills only the
-rest (a checkpoint with images only for a prompt with the same images there). The frontend needs to do nothing beyond
-sending the full prompt each time. Keeping the chat template's
+After every prefill and after every generation the engine checkpoints the recurrent state with its token sequence and
+keeps the most recent few checkpoints (LRU; the post-generation checkpoint uses a separate slot so the prefill one
+remains available if reasoning is stripped on a later turn). A prompt that extends a checkpoint's tokens (strictly
+longer) restores it and prefills only the rest (a checkpoint with images only for a prompt with the same images there).
+The frontend needs to do nothing beyond sending the full prompt each time. Keeping the chat template's
 rendering of earlier turns byte-stable is what makes reuse hit.
 
 Shared prefixes: for each `ck` position past what it restored (and before the prompt's end, not inside an image), the

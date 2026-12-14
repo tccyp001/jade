@@ -3,16 +3,18 @@
 Image input is optional and off by default; text needs nothing of what follows. With it off the server loads no
 vision weights and no torch, and image parts in a request are a 400.
 
-The vision tower runs in PyTorch inside the server process, beside the engine, which fills the RTX 5090:
+The vision tower runs in PyTorch inside the server process, beside the engine, which fills the RTX 5090 (not the 96 GB RTX PRO 6000):
 
 - **On a second GPU**, if the server sees two or more: 50–150 ms an image on an RTX 3090. About 0.9 GB of VRAM for the
   weights, plus activations that grow with the image.
+- **On the same GPU**, if it has 48 GB or more (an RTX PRO 6000): ~3 GB beside the engine; a 1920x1080 screenshot
+  (~2K image tokens) and its answer take about half a second.
 - **On the CPU** otherwise: about 1.5 s for a 500-token screenshot (bf16), more for larger images.
 
 To turn it on:
 
     ./setup.sh --vision        # torch, safetensors, Pillow and numpy in .venv, and the tower's weights (0.9 GB)
-    ./run.sh --vision          # JADE_VISION=1; the tower picks the second GPU if there is one, else the CPU
+    ./run.sh --vision          # JADE_VISION=1; the tower picks the second GPU if there is one, else a 48 GB+ GPU, else the CPU
 
 For the systemd unit, `./setup.sh --vision --service` writes the vision settings into it; by hand, see the commented
 lines in [deploy/jade.service](../deploy/jade.service).
@@ -24,7 +26,7 @@ lines in [deploy/jade.service](../deploy/jade.service).
 | setting | default | with a second GPU (unit template) | meaning |
 |---|---|---|---|
 | `JADE_VISION` / `--vision` | 0 | 1 | load the tower and accept image parts |
-| `JADE_VISION_DEVICE` | the last CUDA device when the server sees two or more, else `cpu` | `cuda:1` | torch device of the tower. Torch numbers the fastest GPU first, so with a 5090 and a 3090 visible, `cuda:1` is the 3090. With a single GPU the tower stays on the CPU: the engine leaves no room beside it. Only the chosen device gets a CUDA context |
+| `JADE_VISION_DEVICE` | the last CUDA device when the server sees two or more, else `cuda:0` when that one GPU has 48 GB or more, else `cpu` | `cuda:1` | torch device of the tower. Torch numbers the fastest GPU first, so with a 5090 and a 3090 visible, `cuda:1` is the 3090. With a single 32 GB GPU the tower stays on the CPU: the engine leaves no room beside it. On an RTX PRO 6000 (96 GB) it shares the GPU with the engine (~3 GB). Only the chosen device gets a CUDA context |
 | `CUDA_VISIBLE_DEVICES` (server) | `0` in the unit, all with `./run.sh --vision` | `0,1` | the GPUs the server sees; the engine command narrows itself to the 5090 (`env CUDA_VISIBLE_DEVICES=0 .../jade --serve`) |
 | `JADE_VISION_WEIGHTS` | `$JADE_DATA/vision/visual.safetensors` | same | the tower's weights (below) |
 | `JADE_VISION_DTYPE` | `bf16` | `bf16` | `bf16` as the reference runs; `fp32` is closer to exact (TF32 off in matmuls and the patch convolution) and 4-6x slower |

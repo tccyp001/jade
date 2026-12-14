@@ -8,6 +8,7 @@ what you need to run jade; the second is for working on jade itself.
 | variable | default | meaning |
 |---|---|---|
 | `JADE_DATA` | `~/jade-data` | where the weights are (and the engine's `requant/` cache, written at first start) |
+| `JADE_GGUF` | `UD-Q4_K_XL` | which of unsloth's files to load: `UD-Q4_K_XL` or `UD-Q6_K_XL` (`./setup.sh --gguf`); another file than the default has its own cache, `requant-<file>/` |
 | `JADE_PORT` | 8087 with `./run.sh` and the unit (8088 for `server/run.sh`) | listen port (`./run.sh --port`) |
 | `JADE_HOST` | `127.0.0.1` | listen address. The server has no authentication: keep it on localhost or put it behind something that has |
 | `JADE_MODEL_ID` | `Qwen4-35B-A3B` | the model id `/v1/models` lists and responses carry |
@@ -15,7 +16,7 @@ what you need to run jade; the second is for working on jade itself.
 | `JADE_TEMPERATURE`, `JADE_TOP_P`, `JADE_TOP_K` | 1.0 / 0.95 / 20 | sampling for requests that do not set it (the model's generation_config.json) |
 | `JADE_READY_TIMEOUT` | 600 | seconds a request waits for a loading engine before failing |
 | `JADE_VISION` | 0 | 1: image input on (`./run.sh --vision`; needs `./setup.sh --vision`) |
-| `JADE_VISION_DEVICE` | the last CUDA device if the server sees two or more, else `cpu` | where the vision tower runs, as a torch device (`cuda:1`, `cpu`) |
+| `JADE_VISION_DEVICE` | the last CUDA device if the server sees two or more, else `cuda:0` on a GPU of 48 GB or more, else `cpu` | where the vision tower runs, as a torch device (`cuda:1`, `cpu`) |
 | `JADE_IMAGE_MAX_PIXELS` | 16777216 | resize budget for images; lower it to spend fewer prompt tokens on big ones (tokens ≈ pixels / 1024) |
 | `QWEN4_DF_WEIGHTS` | `orig` | the DFlash2 drafter checkpoint: `orig` (the published one), `ft` (`<data>/dflash2/model-ft.safetensors`, a locally fine-tuned one, if you have it) or a path. It changes speed, not the output distribution |
 
@@ -59,8 +60,9 @@ Three groups:
 
 | variable | default | meaning |
 |---|---|---|
-| `QWEN4_KV` | by context | K/V cache format: `bf16` (default to 256K), `int8` (to 512K), `q4` (4-bit, Hadamard-rotated, beyond) |
-| `QWEN4_QUANT` | `exp=q4k,rt=q8` | weight precision overrides per group, `group=type,...`; groups `dn attn hcd hcu sh exp lm` take `q4k q5k q6k`, `rt` (router) takes `bf16` or `q8`; `""` keeps the file's types. Requantized matrices are cached in `<data>/requant/` |
+| `QWEN4_KV` | by context & free VRAM | K/V cache format: `bf16` (default to 256K), `int8` (to 512K), `q4` (4-bit, Hadamard-rotated, beyond); steps down automatically when physical free VRAM at start cannot fit the default format. On a GPU of 48 GB or more: the most precise format that fits the free VRAM (bf16 to 2M on the RTX PRO 6000) |
+| `QWEN4_PLE` | by GPU | where the 11.5 GB PLE table lives: `vram` (default on a GPU of 48 GB or more) or `host` (pinned RAM, read over PCIe; the default on the 5090) |
+| `QWEN4_QUANT` | `exp=q4k,rt=q8` | weight precision overrides per group, `group=type,...`; groups `dn attn hcd hcu sh exp lm` take `q4k q5k q6k q8` (`q8`: Q8_0, the one higher type the prefill GEMMs take), `rt` (router) takes `bf16` or `q8`; `""` keeps the file's types. With `JADE_GGUF=UD-Q6_K_XL` the default is `exp=q8,rt=q8`. Requantized matrices are cached in `<data>/requant/` |
 | `QWEN4_FP32` | unset | fp32 activations everywhere instead of int8 (A/B; slow) |
 | `QWEN4_INT8` | `~0` | int8 activation bitmask: bit 0 on, bit 1 + type per weight type (A/B) |
 | `CUDA_MODULE_LOADING` | `EAGER` | set by the engine unless already set: lazy loading stalled a prefill's queued chunks at a kernel's first use |
@@ -87,7 +89,7 @@ Three groups:
 | variable | default | meaning |
 |---|---|---|
 | `QWEN4_PREFILL` | 1 | 0: prompts go through 16-row windows instead of the batched path (A/B; ~1.4k tok/s) |
-| `QWEN4_PF_CHUNK` | 8192 (4096 past 512K) | prefill chunk tokens (32 .. 16384) |
+| `QWEN4_PF_CHUNK` | 8192 (4096 past 512K or low free VRAM) | prefill chunk tokens (32 .. 16384); steps down to 4096 / 2048 automatically when physical free VRAM cannot fit two 8192-token lanes |
 | `QWEN4_PF_LANES` | 2 | 1: one prefill lane (for profiling; QWEN4_PROF times overlap with two) |
 | `QWEN4_PPL_PF` | unset | `--ppl` through the batched prefill path |
 | `QWEN4_PPL_T` | 16 | `--ppl` window width on the window path |

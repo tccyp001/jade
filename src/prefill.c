@@ -47,21 +47,40 @@ typedef struct Pf {
 #define PF_SCORES (1 << 24)   // indexer scores at a time (64 MB)
 #define PF_SELR 2046   // rows of a sub-batch when the bitmaps do not fit the DeltaNet scratch (a multiple of the 11 tokens of
                        // a bf16 prompt attention block: the same blocks as one call)
-// tokens a chunk (QWEN4_PF_CHUNK; by default 8192, and 4096 past a context limit of 524288: two lanes of 4096 fit
-// beside the 4-bit caches where two of 8192 do not, and beat one of 8192)
-int pf_chunk(const Model *m) {
-    static int v = -1;
-    if (v < 0) {
-        v = getenv("QWEN4_PF_CHUNK") ? atoi(getenv("QWEN4_PF_CHUNK")) : m->max_ctx > 524288 ? 4096 : 8192;
-        if (v > PF_MAXT) v = PF_MAXT;
-        if (v < 2 * MAXT) v = 2 * MAXT;
-    }
-    return v;
-}
 // chunks in flight (QWEN4_PF_LANES, 1 or 2)
 static int pf_lanes(void) {
     static int v = -1;
     if (v < 0) v = getenv("QWEN4_PF_LANES") && atoi(getenv("QWEN4_PF_LANES")) == 1 ? 1 : 2;
+    return v;
+}
+// approximate VRAM bytes of pf_alloc() for `chunk` tokens per lane
+size_t pf_bytes(int max_ctx, int chunk, int use_df) {
+    size_t per_tok = (size_t)(use_df ? 248000 : 207000);
+    size_t sw = (size_t)max_ctx / 128;
+    size_t sel = 16 * 256 + 4 * 128 + 640 + sw <= 8192 ? 0 : (size_t)(chunk < PF_SELR ? chunk : PF_SELR) * sw * 4;
+    size_t lane = (size_t)chunk * per_tok + (68ULL << 20) + sel + k_pf_cbuf_bytes(max_ctx);
+    return (size_t)pf_lanes() * lane + (32ULL << 20);
+}
+// tokens a chunk (QWEN4_PF_CHUNK; by default 8192, and 4096 past a context limit of 524288 or when physical free VRAM
+// cannot hold two 8192-token lanes beside the loaded caches and --serve checkpoints)
+int pf_chunk(const Model *m) {
+    static int v = -1;
+    if (v < 0) {
+        if (getenv("QWEN4_PF_CHUNK")) {
+            v = atoi(getenv("QWEN4_PF_CHUNK"));
+        } else {
+            int v0 = m->max_ctx > 524288 ? 4096 : 8192;
+            v = v0;
+            size_t free_b = gpu_free_bytes();
+            size_t post = (m->serve ? ((496ULL + (m->df ? 120ULL : 0)) << 20) : 0) + (448ULL << 20);
+            while (v > 2048 && pf_bytes(m->max_ctx, v, m->df != NULL) + post > free_b) v /= 2;
+            if (v != v0)
+                fprintf(stderr, "VRAM %.1f GiB free: prefill chunk %d -> %d (set QWEN4_PF_CHUNK to override)\n",
+                        free_b / 1073741824.0, v0, v);
+        }
+        if (v > PF_MAXT) v = PF_MAXT;
+        if (v < 2 * MAXT) v = 2 * MAXT;
+    }
     return v;
 }
 // whether the batched path covers this model's weight types (else prompts take step())

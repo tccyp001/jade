@@ -20,7 +20,7 @@ framework underneath.
 
 | | |
 |---|---|
-| GPU | an **NVIDIA RTX 5090** (32 GB, compute capability 12.0). Other GPUs are not supported. A second GPU is optional, for image input only |
+| GPU | an **NVIDIA RTX 5090** (32 GB, compute capability 12.0) or an **RTX PRO 6000 Blackwell** (96 GB, also 12.0; see below). Other GPUs are not supported. A second GPU is optional, for image input only |
 | OS | Linux (x86_64; tested on Ubuntu) |
 | Driver | NVIDIA 580 or newer (the open kernel modules, as RTX 50-series cards need) |
 | CUDA | the CUDA **13** toolkit (`nvcc`), to build; tested with 13.4 |
@@ -201,6 +201,54 @@ without that cache).
 
 A fact planted in the prompt (a "needle") is found at 109K, 248K, 500K and 1M tokens.
 
+### RTX PRO 6000 Blackwell
+
+The RTX PRO 6000 Blackwell (Server Edition: 188 SMs, 96 GB, 1.6 TB/s) is the same architecture as the 5090
+(sm_120) and runs the same kernels; grid sizes follow the device's SM count. `./setup.sh` recognizes it. What its
+96 GB changes, on any GPU of 48 GB or more:
+
+- **The PLE table goes into VRAM** (11.5 GB) instead of pinned host memory: no PCIe reads per token, 11.5 GB of RAM
+  left free, faster loads. `QWEN4_PLE=host` keeps it in RAM.
+- **The K/V cache stays bf16 to the 2M limit**: the engine takes the most precise format that fits the free VRAM
+  instead of the 5090's int8 past 256K and 4-bit past 512K. `QWEN4_KV` still overrides.
+- **Image input runs on the same GPU** (~3 GB beside the engine) instead of the CPU: a 1920x1080 screenshot and its
+  answer take about half a second.
+- **A larger model file fits**: `./setup.sh --gguf UD-Q6_K_XL` downloads unsloth's UD-Q6_K_XL (52 GB, pinned and
+  checksummed like the default), and `JADE_GGUF=UD-Q6_K_XL ./run.sh` serves it. Its experts are Q6_K; the engine turns
+  them into Q8_0 at the first load, since the prefill GEMMs take Q8_0 but not Q6_K (with Q6_K experts prompts read
+  ~27x slower). Its embedding and PLE tables are Q8_0 (IQ4_NL in the default file).
+
+Measured on one RTX PRO 6000 Server Edition (driver 595, CUDA 13.2), on a machine sponsored by
+[instabox.sh](https://instabox.sh), on 2026-12-13: decode tokens/s as in
+Performance above, prefill of a 16K-token prompt, perplexity as in docs/BENCHMARKING.md (lower is better).
+
+| | think | chat | edit | prefill 16K | perplexity | VRAM at 256K / 1M |
+|---|---|---|---|---|---|---|
+| RTX 5090, UD-Q4_K_XL (for reference) | 612 | 507 | 1192 | ~37k | 4.836 | 32 GB, K/V 4-bit at 1M |
+| PRO 6000, UD-Q4_K_XL (default) | 532 | 442 | 1088 | 38.7k | 4.826 | 39 / 54 GiB |
+| PRO 6000, UD-Q6_K_XL, Q6_K experts (`QWEN4_QUANT=rt=q8`) | 487 | 381 | 1001 | 1.4k | 4.811 | 57 GiB / – |
+| PRO 6000, UD-Q6_K_XL, Q8_0 experts (default for this file) | 469 | 354 | 972 | 41.5k | 4.811 | 64 / 78 GiB |
+
+Decode is about 13% below the 5090, which has more memory bandwidth (1.79 against 1.6 TB/s): at batch 1 the engine is
+bandwidth-bound (lm_head reads at ~1.45 TB/s), and the card's extra SMs do not help. With the default file the output
+is the same bits as on the unmodified build. A needle test at 1M context (bf16 K/V) found all three facts at 412K and
+825K tokens; the 825K-token request took 33 s.
+
+**Best practices on an RTX PRO 6000**
+
+- **For a coding agent, keep the default UD-Q4_K_XL.** It is the fastest, and prompt reading (tens of thousands of
+  tokens a second, the cost of every agent turn) is what an agent feels most. Q6_K_XL buys a little quality (perplexity 4.811 against 4.826) for 12–20% of decode speed; prefill stays as fast. Choose it when answers matter more than speed.
+- **Use the room for context, not for weights**: `QWEN4_MAX_CTX=1048576 ./run.sh` keeps the K/V cache in bf16 at 1M
+  tokens (54 GiB in all), with no precision lost to K/V quantization. Raise the client's context window to match
+  (pi: `"contextWindow": 1048576`).
+- **Turn image input on**: `./setup.sh --vision` once, then `./run.sh --vision`. It no longer costs CPU time or a
+  second GPU.
+- **One engine per GPU.** jade is tuned for one session; a second process on the same card halves both. Stop the server
+  (or the service) before benches, which take the GPU lock (`/tmp/minillm-gpu.lock`) but do not stop a running server.
+- **Power and heat are not the limit**: a decode draws about 350 W of the card's 600 W, idle about 90 W.
+- **Disk**: the default file and its cache take ~50 GB; UD-Q6_K_XL adds 52 GB plus its `requant-UD-Q6_K_XL/` cache.
+  Keep them in separate data directories (`JADE_DATA`) or the same one: the engine keeps their caches apart.
+
 ## Limitations
 
 jade is specialized on purpose, and the specialization has costs:
@@ -292,3 +340,6 @@ stdin/stdout protocol in [docs/serve-protocol.md](docs/serve-protocol.md); the d
 MIT, see [LICENSE](LICENSE). Third-party code and data, and their licenses, are listed in [NOTICE](NOTICE) and
 [data/README.md](data/README.md); the server's credits are in [server/README.md](server/README.md#credits). The model
 weights are Qwen's Qwen4-35B-A3B (quantized by unsloth) and RadixArk's DFlash2 draft model, under their own licenses.
+
+Thanks to [instabox.sh](https://instabox.sh) for sponsoring the RTX PRO 6000 machine the PRO 6000 support was built and
+measured on.

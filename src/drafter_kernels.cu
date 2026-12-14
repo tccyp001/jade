@@ -71,17 +71,21 @@ static __device__ __forceinline__ void quant32(float v, QX q, int64_t r, int col
 }
 
 __constant__ int8_t df_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-// rows of the target's IQ4_NL token table: out[r] = embed(ids[r])
-__global__ void df_embed_k(const uint8_t *table, const int *ids, float *out) {
+// rows of the target's token table (IQ4_NL, or Q8_0 with q8): out[r] = embed(ids[r])
+__global__ void df_embed_k(const uint8_t *table, const int *ids, float *out, int q8) {
     PDL_ENTRY();
     int r = blockIdx.x, c = blockIdx.y * 256 + threadIdx.x, i = c % 32;
-    const uint8_t *b = table + (int64_t)ids[r] * (DF_H / 32 * 18) + (c / 32) * 18;
+    const int bb = q8 ? 34 : 18;
+    const uint8_t *b = table + (int64_t)ids[r] * (DF_H / 32 * bb) + (c / 32) * bb;
     float d = __half2float(*(const __half *)b);
+    if (q8) { out[r * DF_H + c] = d * (float)(int8_t)b[2 + i]; return; }
     uint8_t q = b[2 + (i % 16)];
     out[r * DF_H + c] = d * df_iq4nl[i < 16 ? (q & 0xF) : (q >> 4)];
 }
+static int df_embed_q8;
+extern "C" void k_df_set_embed_q8(int q8) { df_embed_q8 = q8; }
 extern "C" void k_df_embed(const uint8_t *table, const int *ids, float *out, int n, cudaStream_t st) {
-    launch(df_embed_k, dim3(n, DF_H / 256), dim3(256), 0, st, table, ids, out);
+    launch(df_embed_k, dim3(n, DF_H / 256), dim3(256), 0, st, table, ids, out, df_embed_q8);
 }
 
 // v = x (+ res); res_out = v (when given); out = v * rsqrt(mean(v^2) + eps) * w      (one block per row)
@@ -152,8 +156,9 @@ extern "C" void k_df_conv_rms(const float *x, const float *d, const float *base,
 
 // per-head RMSNorm and neox rope over the full 128 dims, then the K/V cache writes. Rows r = 0..n-1 sit at positions
 // *pos + r. qkv rows: [q 16 x 128 | k 2 x 128 | v 2 x 128] (has_q) or [k | v]; q is normed + roped in place.
-// Kc, Vc: [DF_RING][2][128] of this layer, by position mod DF_RING. One block per row, one warp per head (18 or 2 warps).
-__global__ void df_qk_k(float *qkv, int ld, int has_q, const float *q_norm, const float *k_norm, const int *pos, float *Kc, float *Vc) {
+// Kc, Vc: bf16 [DF_RING][2][128] of this layer, by position mod DF_RING. One block per row, one warp per head (18 or 2 warps).
+__global__ void df_qk_k(float *qkv, int ld, int has_q, const float *q_norm, const float *k_norm, const int *pos,
+                        __nv_bfloat16 *Kc, __nv_bfloat16 *Vc) {
     PDL_ENTRY();
     int r = blockIdx.x, w = threadIdx.x / WARP, lane = threadIdx.x % WARP;
     int nh = has_q ? DF_NQ + DF_NKV : DF_NKV, p = *pos + r;
@@ -179,14 +184,16 @@ __global__ void df_qk_k(float *qkv, int ld, int has_q, const float *q_norm, cons
     }
     int kh = w - (has_q ? DF_NQ : 0);
     const float *vx = x + DF_NKV * DF_HD;   // v follows the k heads
+    int64_t base = ((int64_t)(p % DF_RING) * DF_NKV + kh) * DF_HD + lane;
     for (int i = 0; i < 4; i++) {
-        Kc[((int64_t)(p % DF_RING) * DF_NKV + kh) * DF_HD + lane + 32 * i] = v[i];
-        Vc[((int64_t)(p % DF_RING) * DF_NKV + kh) * DF_HD + lane + 32 * i] = vx[lane + 32 * i];
+        Kc[base + 32 * i] = __float2bfloat16(v[i]);
+        Vc[base + 32 * i] = __float2bfloat16(vx[lane + 32 * i]);
     }
 }
-extern "C" void k_df_qk(float *qkv, int ld, int has_q, const float *q_norm, const float *k_norm, const int *pos, float *Kc, float *Vc, int n,
+extern "C" void k_df_qk(float *qkv, int ld, int has_q, const float *q_norm, const float *k_norm, const int *pos, void *Kc, void *Vc, int n,
                         cudaStream_t st) {
-    launch(df_qk_k, dim3(n), dim3((has_q ? DF_NQ + DF_NKV : DF_NKV) * WARP), 0, st, qkv, ld, has_q, q_norm, k_norm, pos, Kc, Vc);
+    launch(df_qk_k, dim3(n), dim3((has_q ? DF_NQ + DF_NKV : DF_NKV) * WARP), 0, st, qkv, ld, has_q, q_norm, k_norm, pos,
+           (__nv_bfloat16 *)Kc, (__nv_bfloat16 *)Vc);
 }
 
 // Block attention. Row r (position p + r) attends to keys max(0, p + r - 2047) .. p + r of the cache (the block's own
@@ -198,7 +205,8 @@ extern "C" void k_df_qk(float *qkv, int ld, int has_q, const float *q_norm, cons
 #define DF_KT 32
 #define DF_ATT_SMEM ((8 * DF_HD + DF_KT * (DF_HD + 1) + DF_KT * DF_HD) * 4)
 __device__ __forceinline__ int df_lo(int p) { return max(0, p - (DF_WIN - 1)); }
-__global__ void __launch_bounds__(256) df_attn_k(const float *qkv, int ld, const float *Kc, const float *Vc, const int *pos, float *part) {
+__global__ void __launch_bounds__(256) df_attn_k(const float *qkv, int ld, const __nv_bfloat16 *Kc, const __nv_bfloat16 *Vc,
+                                                 const int *pos, float *part) {
     PDL_ENTRY();
     extern __shared__ float sm[];
     float *qs = sm, *ks = qs + 8 * DF_HD, *vs = ks + DF_KT * (DF_HD + 1);   // q [head][128], K/V tile
@@ -211,16 +219,23 @@ __global__ void __launch_bounds__(256) df_attn_k(const float *qkv, int ld, const
     const float *q = qs + w * DF_HD;
     for (int kt = k0; kt < k1; kt += DF_KT) {
         __syncthreads();
-        for (int i = tid; i < DF_KT * DF_HD / 4; i += 256) {   // coalesced float4 loads of the tile
-            int key = i / (DF_HD / 4), c4 = i % (DF_HD / 4), k = kt + key;
-            float4 kk = make_float4(0, 0, 0, 0), vv = kk;
+        for (int i = tid; i < DF_KT * DF_HD / 8; i += 256) {   // coalesced 16 B (8 bf16) loads of the tile
+            int key = i / (DF_HD / 8), c8 = i % (DF_HD / 8), k = kt + key;
+            uint4 kk = make_uint4(0, 0, 0, 0), vv = kk;
             if (k < k1) {
-                kk = ((const float4 *)(Kc + ((int64_t)(k % DF_RING) * DF_NKV + kh) * DF_HD))[c4];
-                vv = ((const float4 *)(Vc + ((int64_t)(k % DF_RING) * DF_NKV + kh) * DF_HD))[c4];
+                int64_t base = ((int64_t)(k % DF_RING) * DF_NKV + kh) * (DF_HD / 8) + c8;
+                kk = ((const uint4 *)Kc)[base];
+                vv = ((const uint4 *)Vc)[base];
             }
-            float *kr = ks + key * (DF_HD + 1) + 4 * c4;
-            kr[0] = kk.x; kr[1] = kk.y; kr[2] = kk.z; kr[3] = kk.w;
-            ((float4 *)(vs + key * DF_HD))[c4] = vv;
+            const __nv_bfloat162 *kb = (const __nv_bfloat162 *)&kk, *vb = (const __nv_bfloat162 *)&vv;
+            float *kr = ks + key * (DF_HD + 1) + 8 * c8;
+            float2 *vr = (float2 *)(vs + key * DF_HD + 8 * c8);
+#pragma unroll
+            for (int u = 0; u < 4; u++) {
+                float2 kf = __bfloat1622float2(kb[u]);
+                kr[2 * u] = kf.x; kr[2 * u + 1] = kf.y;
+                vr[u] = __bfloat1622float2(vb[u]);
+            }
         }
         __syncthreads();
         int k = kt + lane;
@@ -262,15 +277,17 @@ __global__ void df_merge_k(const float *part, const int *pos, float *out, QX xq)
     out[(int64_t)r * DF_H + h * DF_HD + d] = num / den;
     quant32(num / den, xq, r, DF_H, h * DF_HD + d);
 }
-extern "C" void k_df_attention(const float *qkv, int ld, const float *Kc, const float *Vc, const int *pos, float *part, float *out, int n,
+extern "C" void k_df_attention(const float *qkv, int ld, const void *Kc, const void *Vc, const int *pos, float *part, float *out, int n,
                                QX xq, cudaStream_t st) {
     static int init = 0;
     if (!init) { cudaFuncSetAttribute(df_attn_k, cudaFuncAttributeMaxDynamicSharedMemorySize, DF_ATT_SMEM); init = 1; }
-    launch(df_attn_k, dim3(dim3(DF_NKV, DF_MAXSPLIT, n)), dim3(256), DF_ATT_SMEM, st, qkv, ld, Kc, Vc, pos, part);
+    launch(df_attn_k, dim3(dim3(DF_NKV, DF_MAXSPLIT, n)), dim3(256), DF_ATT_SMEM, st, qkv, ld,
+           (const __nv_bfloat16 *)Kc, (const __nv_bfloat16 *)Vc, pos, part);
     launch(df_merge_k, dim3(dim3(n, DF_NQ)), dim3(DF_HD), 0, st, part, pos, out, xq);
 }
-extern "C" void k_df_attn_only(const float *qkv, int ld, const float *Kc, const float *Vc, const int *pos, float *part, int which, cudaStream_t st) {
-    if (which == 1) launch(df_attn_k, dim3(dim3(DF_NKV, DF_MAXSPLIT, 8)), dim3(256), DF_ATT_SMEM, st, qkv, ld, Kc, Vc, pos, part);
+extern "C" void k_df_attn_only(const float *qkv, int ld, const void *Kc, const void *Vc, const int *pos, float *part, int which, cudaStream_t st) {
+    if (which == 1) launch(df_attn_k, dim3(dim3(DF_NKV, DF_MAXSPLIT, 8)), dim3(256), DF_ATT_SMEM, st, qkv, ld,
+                           (const __nv_bfloat16 *)Kc, (const __nv_bfloat16 *)Vc, pos, part);
     else launch(df_merge_k, dim3(dim3(8, DF_NQ)), dim3(DF_HD), 0, st, part, pos, (float *)part + 1000000, QX{0, 0, 0});
 }
 extern "C" size_t df_part_floats(int n) { return (size_t)n * DF_NQ * DF_MAXSPLIT * (DF_HD + 2); }
@@ -429,20 +446,30 @@ __device__ __forceinline__ void df_mma(int *c, int a0, int a1, int b0) {
 static float *df_g4_part;
 static unsigned *df_g4_cnt;
 __global__ void __launch_bounds__(256) df_gemv4_k(QW W, QX xq, int T, float *y, int64_t ldy, float *part, unsigned *cnt) {
-    PDL_ENTRY();
+    asm volatile("griddepcontrol.launch_dependents;");
     int w = threadIdx.x / WARP, lane = threadIdx.x % WARP, g = lane >> 2, t = lane & 3;
     int tile = blockIdx.x, np2 = W.cols / 64, nch = W.cols / 32, S = gridDim.y, per = (np2 + S - 1) / S;
     int p0 = blockIdx.y * per, p1 = min(np2, p0 + per);
     const uint4 *cw = (const uint4 *)W.w + (int64_t)tile * np2 * 32 + lane;
     const __half2 *sc = (const __half2 *)W.s + (int64_t)tile * np2 * 16;
+    uint4 q0 = make_uint4(0, 0, 0, 0);
+    float2 sa0 = make_float2(0.f, 0.f), sb0 = sa0;
+    if (p0 + w < p1) {
+        int p = p0 + w;
+        q0 = cw[(int64_t)p * 32];
+        sa0 = __half22float2(sc[p * 16 + g]);
+        sb0 = __half22float2(sc[p * 16 + g + 8]);
+    }
+    asm volatile("griddepcontrol.wait;" ::: "memory");
     bool vb = g < T, v0 = 2 * t < T, v1 = 2 * t + 1 < T;
     const int8_t *xb = xq.q + (int64_t)(vb ? g : 0) * W.cols + 8 * t;
     const float *d0p = xq.d + (int64_t)(v0 ? 2 * t : 0) * nch, *d1p = xq.d + (int64_t)(v1 ? 2 * t + 1 : 0) * nch;
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll 4
     for (int p = p0 + w; p < p1; p += 8) {
-        uint4 q = cw[(int64_t)p * 32];
-        float2 sa = __half22float2(sc[p * 16 + g]), sb = __half22float2(sc[p * 16 + g + 8]);
+        uint4 q = p == p0 + w ? q0 : cw[(int64_t)p * 32];
+        float2 sa = p == p0 + w ? sa0 : __half22float2(sc[p * 16 + g]);
+        float2 sb = p == p0 + w ? sb0 : __half22float2(sc[p * 16 + g + 8]);
 #pragma unroll
         for (int h = 0; h < 2; h++) {
             int c = 2 * p + h;
@@ -497,7 +524,7 @@ extern "C" void k_df_gemv4(QW W, QX xq, int T, float *y, int64_t ldy, cudaStream
     int tiles = (W.rows + 15) / 16, np2 = W.cols / 64, S = 1;
     static int nosplit = -1;
     if (nosplit < 0) nosplit = getenv("QWEN4_DF_NOSPLIT") != NULL;
-    while (!nosplit && (tiles < 64 || np2 >= 64) && tiles * S < 340 && np2 / (S + 1) >= 8) S++;
+    while (!nosplit && (tiles < 64 || np2 >= 64) && tiles * S < 2 * k_nsm() && np2 / (S + 1) >= 8) S++;
     if (tiles > DF_G4_TILES || (int64_t)S * tiles * 128 > DF_G4_SCRATCH) S = 1;
     launch(df_gemv4_k, dim3(tiles, S), dim3(256), 0, st, W, xq, T, y, ldy, df_g4_part, df_g4_cnt);
 }

@@ -29,7 +29,7 @@
 typedef struct {
     float *hist[MAX_COMMIT], *S[MAX_COMMIT];
     void *ik[NLAYER];          // the attention layers' raw indexer key rings (the open block's rows below n)
-    float *dk[DF_LAYERS], *dv[DF_LAYERS];   // prefix slots: the drafter's K/V of positions n - DF_WIN .. n - 1 (else NULL)
+    uint16_t *dk[DF_LAYERS], *dv[DF_LAYERS];   // prefix slots: the drafter's bf16 K/V of positions n - DF_WIN .. n - 1 (else NULL)
     int *tok, n;
     uint64_t at;               // how the state was computed: the hash chain of its prefill's cuts (see kv_at)
     int nimg;                  // the images among the tokens, by content hash
@@ -102,8 +102,8 @@ static void srv_copy(Model *m, SrvSlot *s, int save) {
     for (int p = lo; s->dk[0] && p < s->n;) {   // the draft ring's rows of positions lo .. n - 1 (two runs where it wraps)
         int r = p % DF_RING, c = s->n - p < DF_RING - r ? s->n - p : DF_RING - r;
         for (int i = 0; i < DF_LAYERS; i++) {
-            srv_dcopy(m, s->dk[i] + (size_t)(p - lo) * 256, m->df->Kc[i] + (size_t)r * 256, (size_t)c * 256 * 4, save);
-            srv_dcopy(m, s->dv[i] + (size_t)(p - lo) * 256, m->df->Vc[i] + (size_t)r * 256, (size_t)c * 256 * 4, save);
+            srv_dcopy(m, s->dk[i] + (size_t)(p - lo) * 256, m->df->Kc[i] + (size_t)r * 256, (size_t)c * 256 * 2, save);
+            srv_dcopy(m, s->dv[i] + (size_t)(p - lo) * 256, m->df->Vc[i] + (size_t)r * 256, (size_t)c * 256 * 2, save);
         }
         p += c;
     }
@@ -118,8 +118,8 @@ void serve(Model *m, int spec, int use_df) {
         for (int i = 0; i < NLAYER; i++) slot[k].ik[i] = m->L[i].recurrent ? NULL : dalloc((size_t)IK_RING * 128 * 2);
         for (int i = 0; i < DF_LAYERS; i++) {
             int keep = k >= SRV_SLOTS && use_df;
-            slot[k].dk[i] = keep ? dalloc((size_t)DF_WIN * 256 * 4) : NULL;
-            slot[k].dv[i] = keep ? dalloc((size_t)DF_WIN * 256 * 4) : NULL;
+            slot[k].dk[i] = keep ? dalloc((size_t)DF_WIN * 256 * 2) : NULL;
+            slot[k].dv[i] = keep ? dalloc((size_t)DF_WIN * 256 * 2) : NULL;
         }
         slot[k].n = 0;
         slot[k].at = 0;
@@ -320,7 +320,7 @@ void serve(Model *m, int spec, int use_df) {
             for (int i = 0; i < na; i++) printf(i ? ",%d" : " %d", acc_[i]);
             printf("\n");
             fflush(stdout);
-            nkeep = a + 1;
+            nkeep = stop || emitted >= n_gen ? na : a + 1;
             for (int i = 0; i < nkeep; i++) kv[m->host_pos + i] = win[i];   // the window's kept rows are in the cache
             kv_n = m->host_pos + nkeep;
             m->host_pos += nkeep;
@@ -328,6 +328,24 @@ void serve(Model *m, int spec, int use_df) {
             if (stop) { reason = "stop"; break; }
         }
         double t2 = now();
+        if (nkeep > 0 && kv_n > np) {   // commit the last window's emitted rows and checkpoint the post-decode state
+            CK(cudaMemcpyAsync(m->nkeep, &nkeep, 4, cudaMemcpyHostToDevice, m->st));
+            commit(m, 0);
+            kv_at[kv_n] = chain = srv_chain(chain, -kv_n);
+            int post = -1;
+            for (int k = 0; k < SRV_SLOTS; k++)
+                if (k != dst && (post < 0 || slot[k].used < slot[post].used)) post = k;
+            if (post >= 0) {
+                slot[post].n = kv_n;
+                slot[post].at = chain;
+                srv_copy(m, &slot[post], 1);
+                CK(cudaStreamSynchronize(m->st));
+                memcpy(slot[post].tok, kv, (size_t)kv_n * 4);
+                slot[post].nimg = kv_nimg;
+                memcpy(slot[post].ihash, kv_ihash, (size_t)kv_nimg * 8);
+                slot[post].used = ++clock_;
+            }
+        }
         printf("E id=%lu reason=%s reused=%d prompt=%d prefill_ms=%.1f gen=%d gen_ms=%.1f\n", id, reason, reuse, np, (t1 - t0) * 1e3,
                emitted, (t2 - t1) * 1e3);
         fflush(stdout);
